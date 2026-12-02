@@ -336,7 +336,11 @@ Open **GitHub → Actions → CastNexus Release → Run workflow** on `main`, th
 
 Standalone CLI and Desktop artifacts can be downloaded from the workflow run for 14 days.
 
-For a Docker-only run, choose one image or **all**. The default is **dashboard**.
+For a Docker-only run, choose **auto**, an individual image, or **all**.
+**Auto** compares build inputs with the published tags for the selected channel
+and architecture. Images without build metadata are rebuilt once. Explicit
+image selection rebuilds that image even if its source matches. BuildKit
+reuses cached layers across runs. Enable **no_cache** for a clean rebuild.
 Then pick **both**, **amd64**, or **arm64**. Each architecture
 publishes independently as `:beta-amd64`, `:beta-arm64`, `:latest-amd64`, or
 `:latest-arm64`, with matching version-specific tags. For example, set

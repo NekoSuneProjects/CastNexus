@@ -18,6 +18,7 @@ on:
         required: true
         type: choice
         options:
+          - auto
           - dashboard
           - dns
           - intercept
@@ -25,7 +26,11 @@ on:
           - vrchat-relay
           - relaystream
           - all
-        default: dashboard
+        default: auto
+      no_cache:
+        description: Rebuild selected images from scratch
+        type: boolean
+        default: false
       architecture:
         description: Docker architecture (full releases always build both)
         required: true
@@ -73,7 +78,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       channel: ${{ steps.meta.outputs.channel }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
-      docker_images: ${{ steps.meta.outputs.docker_images }}
+      docker_images: ${{ steps.detect.outputs.images || steps.meta.outputs.docker_images }}
     steps:
       - id: meta
         shell: bash
@@ -130,6 +135,48 @@ jobs:
           echo "docker_images=$IMAGES" >> "$GITHUB_OUTPUT"
 
           echo "CastNexus $VERSION ($CHANNEL)"
+
+      - uses: docker/setup-buildx-action@v3
+        if: inputs.target == 'docker' && inputs.docker_image == 'auto'
+      - uses: docker/login-action@v3
+        if: inputs.target == 'docker' && inputs.docker_image == 'auto'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Detect changed Docker images
+        id: detect
+        if: inputs.target == 'docker' && inputs.docker_image == 'auto'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHITECTURE: ${{ inputs.architecture }}
+          CHANNEL_TAG: ${{ steps.meta.outputs.channel == 'stable' && 'latest' || 'beta' }}
+        run: |
+          set -euo pipefail
+          images=()
+          architectures=("$ARCHITECTURE")
+          if [[ "$ARCHITECTURE" == both ]]; then architectures=(amd64 arm64); fi
+          docker_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/docker")
+          docker_files=$(jq -r '.tree[] | select(.path == "Dockerfile" or .path == "Dockerfile.dockerignore") | .sha' <<< "$docker_tree" | paste -sd :)
+          for service in dashboard dns intercept oauth-broker vrchat-relay relaystream; do
+            fingerprint=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$service" --jq ".tree[] | select(.path == \"$service\") | .sha")
+            test -n "$fingerprint"
+            if [[ "$service" == dashboard ]]; then fingerprint="$fingerprint:$docker_files"; fi
+
+            for arch in "${architectures[@]}"; do
+              tag="ghcr.io/${GITHUB_REPOSITORY,,}-$service:$CHANNEL_TAG-$arch"
+              published=$(docker buildx imagetools inspect --raw "$tag" 2>/dev/null |
+                jq -r '.annotations["io.castnexus.build-inputs"] // empty') || published=""
+              if [[ "$published" != "$fingerprint" ]]; then
+                echo "$service needs a build ($arch)"
+                images+=("$service")
+                break
+              fi
+            done
+          done
+          printf 'images=%s\n' "$(jq -cn '$ARGS.positional' --args "${images[@]}")" >> "$GITHUB_OUTPUT"
+          if [[ "${#images[@]}" == 0 ]]; then echo "All selected Docker images are up to date."; fi
 
   build-electron:
     if: ${{ inputs.target == 'all' || inputs.target == 'desktop' }}
@@ -232,7 +279,7 @@ jobs:
             cli/dist/castnexus-cli*
 
   docker-publish:
-    if: ${{ inputs.target == 'all' || inputs.target == 'docker' }}
+    if: ${{ (inputs.target == 'all' || inputs.target == 'docker') && needs.meta.outputs.docker_images != '[]' }}
     name: Docker ${{ matrix.service }} (${{ matrix.arch }})
     needs: meta
     strategy:
@@ -277,6 +324,21 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
           echo "repo=$REPO" >> "$GITHUB_OUTPUT"
+      - name: Identify the image build inputs
+        id: source
+        shell: bash
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: |
+          set -euo pipefail
+          revision=$(git rev-parse HEAD)
+          fingerprint=$(git rev-parse "HEAD:$SERVICE")
+          if [[ "$SERVICE" == dashboard ]]; then
+            docker_files=$(git -C _docker ls-tree HEAD -- Dockerfile Dockerfile.dockerignore | awk '{print $3}' | paste -sd :)
+            fingerprint="$fingerprint:$docker_files"
+          fi
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
       - name: Build and push ${{ matrix.service }} image
         id: image
         uses: docker/build-push-action@v6
@@ -288,7 +350,7 @@ jobs:
           build-args: |
             CASTNEXUS_VERSION=${{ steps.tags.outputs.version }}
             CASTNEXUS_CHANNEL=${{ steps.tags.outputs.channel }}
-            CASTNEXUS_REVISION=${{ github.sha }}
+            CASTNEXUS_REVISION=${{ steps.source.outputs.revision }}
           tags: |
             ghcr.io/${{ steps.tags.outputs.repo }}-${{ matrix.service }}:${{ steps.tags.outputs.version }}-${{ matrix.arch }}
             ghcr.io/${{ steps.tags.outputs.repo }}-${{ matrix.service }}:${{ steps.tags.outputs.channel == 'stable' && 'latest' || 'beta' }}-${{ matrix.arch }}
@@ -296,9 +358,15 @@ jobs:
             org.opencontainers.image.title=CastNexus ${{ matrix.service }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.tags.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha,scope=castnexus-${{ matrix.service }}-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=castnexus-${{ matrix.service }}-${{ matrix.arch }}
+            org.opencontainers.image.revision=${{ steps.source.outputs.revision }}
+          annotations: index:io.castnexus.build-inputs=${{ steps.source.outputs.fingerprint }}
+          provenance: true
+          no-cache: ${{ inputs.no_cache }}
+          cache-from: |
+            type=gha,scope=castnexus-${{ matrix.service }}-${{ matrix.arch }}
+            type=gha,scope=castnexus-${{ matrix.service }}
+            type=registry,ref=ghcr.io/${{ steps.tags.outputs.repo }}-${{ matrix.service }}:buildcache-${{ matrix.arch }}
+          cache-to: type=registry,ref=ghcr.io/${{ steps.tags.outputs.repo }}-${{ matrix.service }}:buildcache-${{ matrix.arch }},mode=max
 
       - name: Save published image digest
         env:
