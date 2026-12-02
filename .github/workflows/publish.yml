@@ -66,7 +66,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
         with:
-          ref: dashboard
+          repository: NekoSuneProjects/CastNexus-Dashboard
+          ref: main
+          token: ${{ secrets.CASTNEXUS_DASHBOARD_TOKEN }}
+          persist-credentials: false
           path: _dashboard-branch
       - name: Place dashboard app for bundling
         shell: bash
