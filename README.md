@@ -325,13 +325,23 @@ number to all of them at once:
 .github/workflows/release.yml
 ```
 
-Open **GitHub → Actions → CastNexus Release → Run workflow**.
+Open **GitHub → Actions → CastNexus Release → Run workflow** on `main`, then choose a target.
+
+| Target | Result |
+| --- | --- |
+| `docker` (default) | Publishes the six CastNexus Docker images to GHCR for AMD64 and ARM64 on the selected channel. |
+| `cli` | Builds the Windows and Linux CLI binaries and uploads them as workflow artifacts. |
+| `desktop` | Builds the Windows and Linux desktop installers and uploads them as workflow artifacts. |
+| `all` | Builds every target and publishes a GitHub Release or Pre-release. |
+
+Standalone CLI and Desktop artifacts can be downloaded from the workflow run for 14 days.
 
 ## Make a beta
 
 Choose:
 
 ```text
+Target: all
 Channel: beta
 Version: 1.3.0
 ```
@@ -356,6 +366,7 @@ The workflow then:
 Run the same workflow **from `main`** with:
 
 ```text
+Target: all
 Channel: stable
 Version: 1.3.0
 ```

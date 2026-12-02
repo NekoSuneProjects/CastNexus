@@ -3,6 +3,16 @@ name: CastNexus Release
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: Build target (individual CLI and Desktop builds upload Actions artifacts)
+        required: true
+        type: choice
+        options:
+          - docker
+          - cli
+          - desktop
+          - all
+        default: docker
       channel:
         description: Release channel
         required: true
@@ -90,6 +100,7 @@ jobs:
           echo "CastNexus $VERSION ($CHANNEL)"
 
   build-electron:
+    if: ${{ inputs.target == 'all' || inputs.target == 'desktop' }}
     needs: meta
     strategy:
       matrix:
@@ -142,13 +153,15 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: electron-${{ matrix.target }}
-          retention-days: 1
+          retention-days: ${{ inputs.target == 'all' && 1 || 14 }}
           path: |
             electron/dist/*.exe
             electron/dist/*.AppImage
             electron/dist/*.deb
 
   build-cli:
+    if: ${{ inputs.target == 'all' || inputs.target == 'cli' }}
+    needs: meta
     strategy:
       matrix:
         include:
@@ -182,11 +195,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: cli-${{ matrix.target }}
-          retention-days: 1
+          retention-days: ${{ inputs.target == 'all' && 1 || 14 }}
           path: |
             cli/dist/castnexus-cli*
 
   docker-publish:
+    if: ${{ inputs.target == 'all' || inputs.target == 'docker' }}
     needs: meta
     strategy:
       fail-fast: false
@@ -251,6 +265,7 @@ jobs:
           cache-to: type=gha,mode=max,scope=castnexus-${{ matrix.service }}
 
   release:
+    if: ${{ inputs.target == 'all' }}
     needs: [meta, build-electron, build-cli, docker-publish]
     runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted","neko-build"]') || 'ubuntu-latest' }}
     permissions:
