@@ -3,6 +3,43 @@ name: CastNexus Release
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: Build target (individual CLI and Desktop builds upload Actions artifacts)
+        required: true
+        type: choice
+        options:
+          - docker
+          - cli
+          - desktop
+          - all
+        default: docker
+      docker_image:
+        description: Docker image (full releases always build every image)
+        required: true
+        type: choice
+        options:
+          - auto
+          - dashboard
+          - dns
+          - intercept
+          - oauth-broker
+          - vrchat-relay
+          - relaystream
+          - all
+        default: auto
+      no_cache:
+        description: Rebuild selected images from scratch
+        type: boolean
+        default: false
+      architecture:
+        description: Docker architecture (full releases always build both)
+        required: true
+        type: choice
+        options:
+          - both
+          - amd64
+          - arm64
+        default: both
       channel:
         description: Release channel
         required: true
@@ -41,12 +78,15 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       channel: ${{ steps.meta.outputs.channel }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      docker_images: ${{ steps.detect.outputs.images || steps.meta.outputs.docker_images }}
     steps:
       - id: meta
         shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_CHANNEL: ${{ inputs.channel }}
+          BUILD_TARGET: ${{ inputs.target }}
+          DOCKER_IMAGE: ${{ inputs.docker_image }}
         run: |
           set -euo pipefail
 
@@ -87,9 +127,59 @@ jobs:
           echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
 
+          if [[ "$BUILD_TARGET" == "all" || "$DOCKER_IMAGE" == "all" ]]; then
+            IMAGES='["dashboard","dns","intercept","oauth-broker","vrchat-relay","relaystream"]'
+          else
+            IMAGES=$(jq -cn --arg image "$DOCKER_IMAGE" '[$image]')
+          fi
+          echo "docker_images=$IMAGES" >> "$GITHUB_OUTPUT"
+
           echo "CastNexus $VERSION ($CHANNEL)"
 
+      - uses: docker/setup-buildx-action@v3
+        if: inputs.target == 'docker' && inputs.docker_image == 'auto'
+      - uses: docker/login-action@v3
+        if: inputs.target == 'docker' && inputs.docker_image == 'auto'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Detect changed Docker images
+        id: detect
+        if: inputs.target == 'docker' && inputs.docker_image == 'auto'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHITECTURE: ${{ inputs.architecture }}
+          CHANNEL_TAG: ${{ steps.meta.outputs.channel == 'stable' && 'latest' || 'beta' }}
+        run: |
+          set -euo pipefail
+          images=()
+          architectures=("$ARCHITECTURE")
+          if [[ "$ARCHITECTURE" == both ]]; then architectures=(amd64 arm64); fi
+          docker_tree=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/docker")
+          docker_files=$(jq -r '.tree[] | select(.path == "Dockerfile" or .path == "Dockerfile.dockerignore") | .sha' <<< "$docker_tree" | paste -sd :)
+          for service in dashboard dns intercept oauth-broker vrchat-relay relaystream; do
+            fingerprint=$(gh api "repos/$GITHUB_REPOSITORY/git/trees/$service" --jq ".tree[] | select(.path == \"$service\") | .sha")
+            test -n "$fingerprint"
+            if [[ "$service" == dashboard ]]; then fingerprint="$fingerprint:$docker_files"; fi
+
+            for arch in "${architectures[@]}"; do
+              tag="ghcr.io/${GITHUB_REPOSITORY,,}-$service:$CHANNEL_TAG-$arch"
+              published=$(docker buildx imagetools inspect --raw "$tag" 2>/dev/null |
+                jq -r '.annotations["io.castnexus.build-inputs"] // empty') || published=""
+              if [[ "$published" != "$fingerprint" ]]; then
+                echo "$service needs a build ($arch)"
+                images+=("$service")
+                break
+              fi
+            done
+          done
+          printf 'images=%s\n' "$(jq -cn '$ARGS.positional' --args "${images[@]}")" >> "$GITHUB_OUTPUT"
+          if [[ "${#images[@]}" == 0 ]]; then echo "All selected Docker images are up to date."; fi
+
   build-electron:
+    if: ${{ inputs.target == 'all' || inputs.target == 'desktop' }}
     needs: meta
     strategy:
       matrix:
@@ -142,13 +232,15 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: electron-${{ matrix.target }}
-          retention-days: 1
+          retention-days: ${{ inputs.target == 'all' && 1 || 14 }}
           path: |
             electron/dist/*.exe
             electron/dist/*.AppImage
             electron/dist/*.deb
 
   build-cli:
+    if: ${{ inputs.target == 'all' || inputs.target == 'cli' }}
+    needs: meta
     strategy:
       matrix:
         include:
@@ -182,17 +274,20 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: cli-${{ matrix.target }}
-          retention-days: 1
+          retention-days: ${{ inputs.target == 'all' && 1 || 14 }}
           path: |
             cli/dist/castnexus-cli*
 
   docker-publish:
+    if: ${{ (inputs.target == 'all' || inputs.target == 'docker') && needs.meta.outputs.docker_images != '[]' }}
+    name: Docker ${{ matrix.service }} (${{ matrix.arch }})
     needs: meta
     strategy:
       fail-fast: false
       matrix:
-        service: [dashboard, dns, intercept, oauth-broker, vrchat-relay, relaystream]
-    runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted","neko-build"]') || 'ubuntu-latest' }}
+        service: ${{ fromJSON(needs.meta.outputs.docker_images) }}
+        arch: ${{ fromJSON((inputs.target == 'all' || inputs.architecture == 'both') && '["amd64","arm64"]' || format('["{0}"]', inputs.architecture)) }}
+    runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted","neko-build"]') || (matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest') }}
     permissions:
       contents: read
       packages: write
@@ -213,6 +308,7 @@ jobs:
             Dockerfile.dockerignore
           sparse-checkout-cone-mode: false
       - uses: docker/setup-qemu-action@v3
+        if: inputs.runner == 'self-hosted'
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -228,30 +324,99 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
           echo "repo=$REPO" >> "$GITHUB_OUTPUT"
+      - name: Identify the image build inputs
+        id: source
+        shell: bash
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: |
+          set -euo pipefail
+          revision=$(git rev-parse HEAD)
+          fingerprint=$(git rev-parse "HEAD:$SERVICE")
+          if [[ "$SERVICE" == dashboard ]]; then
+            docker_files=$(git -C _docker ls-tree HEAD -- Dockerfile Dockerfile.dockerignore | awk '{print $3}' | paste -sd :)
+            fingerprint="$fingerprint:$docker_files"
+          fi
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
       - name: Build and push ${{ matrix.service }} image
+        id: image
         uses: docker/build-push-action@v6
         with:
           context: ./${{ matrix.service }}
           file: ${{ matrix.service == 'dashboard' && './_docker/Dockerfile' || '' }}
           push: true
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/${{ matrix.arch }}
           build-args: |
             CASTNEXUS_VERSION=${{ steps.tags.outputs.version }}
             CASTNEXUS_CHANNEL=${{ steps.tags.outputs.channel }}
-            CASTNEXUS_REVISION=${{ github.sha }}
+            CASTNEXUS_REVISION=${{ steps.source.outputs.revision }}
           tags: |
-            ghcr.io/${{ steps.tags.outputs.repo }}-${{ matrix.service }}:${{ steps.tags.outputs.version }}
-            ghcr.io/${{ steps.tags.outputs.repo }}-${{ matrix.service }}:${{ steps.tags.outputs.channel == 'stable' && 'latest' || 'beta' }}
+            ghcr.io/${{ steps.tags.outputs.repo }}-${{ matrix.service }}:${{ steps.tags.outputs.version }}-${{ matrix.arch }}
+            ghcr.io/${{ steps.tags.outputs.repo }}-${{ matrix.service }}:${{ steps.tags.outputs.channel == 'stable' && 'latest' || 'beta' }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.title=CastNexus ${{ matrix.service }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.tags.outputs.version }}
-            org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha,scope=castnexus-${{ matrix.service }}
-          cache-to: type=gha,mode=max,scope=castnexus-${{ matrix.service }}
+            org.opencontainers.image.revision=${{ steps.source.outputs.revision }}
+          annotations: index:io.castnexus.build-inputs=${{ steps.source.outputs.fingerprint }}
+          provenance: true
+          no-cache: ${{ inputs.no_cache }}
+          cache-from: |
+            type=gha,scope=castnexus-${{ matrix.service }}-${{ matrix.arch }}
+            type=gha,scope=castnexus-${{ matrix.service }}
+            type=registry,ref=ghcr.io/${{ steps.tags.outputs.repo }}-${{ matrix.service }}:buildcache-${{ matrix.arch }}
+          cache-to: type=registry,ref=ghcr.io/${{ steps.tags.outputs.repo }}-${{ matrix.service }}:buildcache-${{ matrix.arch }},mode=max
+
+      - name: Save published image digest
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: printf '%s\n' "$DIGEST" > image-digest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docker-digest-${{ matrix.service }}-${{ matrix.arch }}
+          path: image-digest
+          if-no-files-found: error
+          overwrite: true
+
+  docker-manifests:
+    if: ${{ inputs.target == 'all' || (inputs.target == 'docker' && inputs.architecture == 'both') }}
+    needs: [meta, docker-publish]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJSON(needs.meta.outputs.docker_images) }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: docker-digest-${{ matrix.service }}-*
+          path: digests
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish multi-architecture tags
+        env:
+          SERVICE: ${{ matrix.service }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          CHANNEL_TAG: ${{ needs.meta.outputs.channel == 'stable' && 'latest' || 'beta' }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}-$SERVICE"
+          AMD64=$(cat "digests/docker-digest-$SERVICE-amd64/image-digest")
+          ARM64=$(cat "digests/docker-digest-$SERVICE-arm64/image-digest")
+          docker buildx imagetools create \
+            --tag "$IMAGE:$VERSION" --tag "$IMAGE:$CHANNEL_TAG" \
+            "$IMAGE@$AMD64" "$IMAGE@$ARM64"
 
   release:
-    needs: [meta, build-electron, build-cli, docker-publish]
+    if: ${{ inputs.target == 'all' }}
+    needs: [meta, build-electron, build-cli, docker-manifests]
     runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted","neko-build"]') || 'ubuntu-latest' }}
     permissions:
       contents: write
