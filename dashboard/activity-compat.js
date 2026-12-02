@@ -36,26 +36,26 @@ function compatConfig(env = process.env) {
 
 function compatPath(login) { return `${PATH_PREFIX}/${String(login).toLowerCase()}`; }
 
-function ffmpegArgs({ login, rtmpOrigin, rtspOrigin, config }) {
+function ffmpegArgs({ login, rtspOrigin, config }) {
   const kbps = parseFloat(config.bitrate) * (/m$/i.test(config.bitrate) ? 1000 : 1);
   return [
     "-hide_banner", "-loglevel", "warning",
-    "-fflags", "nobuffer", "-i", `${rtmpOrigin}/public/${login}`,
+    "-nostdin", "-rtsp_transport", "tcp", "-i", `${rtspOrigin}/public/${login}`,
     "-map", "0:v:0", "-map", "0:a:0?",
     "-vf", `scale=-2:'min(${config.height},ih)':flags=bilinear,fps=${config.fps},format=yuv420p`,
     // Realtime VP9: fastest preset, row multithreading, no lookahead.
     "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1", "-tile-columns", "2",
     "-lag-in-frames", "0", "-error-resilient", "1", "-static-thresh", "0",
     "-b:v", config.bitrate, "-maxrate", `${Math.round(kbps * 1.2)}k`, "-bufsize", `${Math.round(kbps * 2)}k`,
-    "-g", String(config.fps * 2), "-keyint_min", String(config.fps * 2),
+    "-g", String(config.fps), "-keyint_min", String(config.fps),
     "-c:a", "libopus", "-b:a", "128k", "-ar", "48000", "-ac", "2",
-    "-f", "rtsp", "-rtsp_transport", "tcp", `${rtspOrigin}/${compatPath(login)}`,
+    // FFmpeg marks the VP9 RTP packetizer experimental.
+    "-strict", "experimental", "-f", "rtsp", "-rtsp_transport", "tcp", `${rtspOrigin}/${compatPath(login)}`,
   ];
 }
 
 function createCompatManager({
   env = process.env,
-  rtmpOrigin = process.env.MEDIA_RTMP_ORIGIN || "rtmp://127.0.0.1:1935",
   rtspOrigin = process.env.MEDIA_RTSP_ORIGIN || "rtsp://127.0.0.1:8554",
   mediamtxApi = process.env.MEDIAMTX_API || "http://127.0.0.1:9997",
   spawnImpl = defaultSpawn,
@@ -75,13 +75,13 @@ function createCompatManager({
   }
 
   function start(login) {
-    const child = spawnImpl("ffmpeg", ffmpegArgs({ login, rtmpOrigin, rtspOrigin, config }), { stdio:["ignore", "ignore", "pipe"] });
-    const job = { child, startedAt:now(), lastUsed:now(), ready:false, checkedAt:0, stderr:"" };
-    child.stderr?.on("data", d => { job.stderr = (job.stderr + d).slice(-2000); });
+    const child = spawnImpl("ffmpeg", ffmpegArgs({ login, rtspOrigin, config }), { stdio:["ignore", "ignore", "pipe"] });
+    const job = { child, startedAt:now(), lastUsed:now(), ready:false, checkedAt:null, stderr:"" };
+    child.stderr?.on("data", d => { job.stderr = (job.stderr + d).slice(-4000); });
     child.on("exit", code => {
       if (jobs.get(login) !== job) return;
       jobs.delete(login);
-      log(`[discord-activity] VP9 compatibility stream for ${login} exited (code ${code})${job.stderr ? `: ${job.stderr.trim().split(/\r?\n/).slice(-2).join(" | ")}` : ""}`);
+      log(`[discord-activity] VP9 compatibility stream for ${login} exited (code ${code})${job.stderr ? `: ${job.stderr.trim().split(/\r?\n/).slice(-8).join(" | ")}` : ""}`);
     });
     child.on("error", err => { if (jobs.get(login) === job) { jobs.delete(login); log(`[discord-activity] could not start FFmpeg for the VP9 stream: ${err.message}`); } });
     jobs.set(login, job);
@@ -91,7 +91,7 @@ function createCompatManager({
 
   async function pathReady(login) {
     try {
-      const r = await fetchImpl(`${mediamtxApi}/v3/paths/get/${encodeURIComponent(PATH_PREFIX)}/${encodeURIComponent(login)}`);
+      const r = await fetchImpl(`${mediamtxApi}/v3/paths/get/${PATH_PREFIX}/${encodeURIComponent(login)}`);
       if (!r.ok) return false;
       return !!(await r.json()).ready;
     } catch { return false; }
@@ -107,7 +107,7 @@ function createCompatManager({
       job = start(login);
     }
     job.lastUsed = now();
-    if (!job.ready && now() - job.checkedAt > 800) { job.checkedAt = now(); job.ready = await pathReady(login); }
+    if (job.checkedAt === null || now() - job.checkedAt > 800) { job.checkedAt = now(); job.ready = await pathReady(login); }
     return { enabled:true, ready:job.ready, path:compatPath(login), url:`/hls/${compatPath(login)}/index.m3u8` };
   }
 

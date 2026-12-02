@@ -609,6 +609,7 @@ function activeSessionFor(accountId) {
 function activeSourceFor(accountId) { return activeSessionFor(accountId)?.source || null; }
 function stopOutputsFor(accountId) { activeFeedPath.delete(accountId); stopAllDestinationsFor(accountId); stopRepublish(accountId); stopCompositorFor(accountId); }
 async function startRelayPushFor(account, pathName) {
+  if (activeProfile(account)?.mode === "discord") return;
   try {
     const dest = await relayPush.relayDestinationFor(account);
     if (!dest) return;
@@ -623,6 +624,10 @@ function startOutputsFor(account, pathName) {
   activeFeedPath.set(account.twitchUserId, pathName);
   probeSourceFor(account, pathName);
   startRepublish(account, pathName);
+  if (activeProfile(account)?.mode === "discord") {
+    stopAllDestinationsFor(account.twitchUserId);
+    return;
+  }
   // Program compositors are started on demand by the destinations that read
   // them (see acquireProgram), so an all-passthrough setup never launches
   // Chromium or re-encodes video at all.
@@ -773,7 +778,14 @@ function fixRedirectPrefix(prefix) { return proxyRes => { const location = proxy
 app.use("/setup", require("./setup-routes"));
 // X-CastNexus-Route lets the Discord Activity's diagnostics tell this route's
 // answers apart from a reverse proxy / CDN in front of CastNexus.
-app.use("/hls", createProxyMiddleware({ target:"http://127.0.0.1:8888", changeOrigin:true, pathRewrite:{ "^/hls":"" }, ws:true, onProxyRes:proxyRes => { fixRedirectPrefix("/hls")(proxyRes); proxyRes.headers["x-castnexus-route"] = "hls"; } }));
+app.use("/hls", createProxyMiddleware({ target:"http://127.0.0.1:8888", changeOrigin:true, pathRewrite:{ "^/hls":"" }, ws:true, onProxyRes:(proxyRes,req) => {
+  fixRedirectPrefix("/hls")(proxyRes);
+  proxyRes.headers["x-castnexus-route"] = "hls";
+  if (/\.m3u8(?:\?|$)/.test(req.originalUrl || req.url)) {
+    proxyRes.headers["cache-control"] = "no-store";
+    proxyRes.headers["x-accel-buffering"] = "no";
+  }
+} }));
 app.use("/vrchat-hls", createProxyMiddleware({ target:"http://127.0.0.1:8898", changeOrigin:true, pathRewrite:{ "^/vrchat-hls":"" }, ws:true, onProxyRes:fixRedirectPrefix("/vrchat-hls") }));
 app.use("/webrtc", createProxyMiddleware({ target:"http://127.0.0.1:8889", changeOrigin:true, pathRewrite:{ "^/webrtc":"" }, ws:true, onProxyRes:fixRedirectPrefix("/webrtc") }));
 // Discord Activity watch page (CASTNEXUS_DISCORD_ACTIVITY=true). Mounted before

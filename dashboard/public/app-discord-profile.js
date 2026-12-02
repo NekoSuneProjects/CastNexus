@@ -1,5 +1,5 @@
 // Discord Activity profiles (Docker only, CASTNEXUS_DISCORD_ACTIVITY=true).
-// A console capture whose only output is the Discord Activity. Its Studio is
+// A console capture for Discord Activity with public HLS playback. Its Studio is
 // trimmed down to: Discord Activity (console capture + stream key + Discord
 // link), Profiles, Settings, and Admin for the host owner. Overview, Sources,
 // Destinations, Overlay Studio, Music 24/7 and Reruns are hidden.
@@ -17,8 +17,12 @@
     const live = captureLive();
     const host = S.status?.mediaHost || "";
     const activityUrl = `${location.origin}/activity/`;
+    const base = S.status?.publicBaseUrl?.effective || location.origin;
+    const hlsUrl = S.status?.twitchLogin
+      ? `${base}/hls/public/${encodeURIComponent(S.status.twitchLogin)}/index.m3u8`
+      : "";
     return `
-      ${pageHead("DISCORD ACTIVITY", "Discord Activity", `${p?.name || "This profile"} captures your console and plays it only inside Discord voice channels (🚀 Activities). No overlays, music or restream destinations.`)}
+      ${pageHead("DISCORD ACTIVITY", "Discord Activity", `${p?.name || "This profile"} captures your console for Discord Activity and public HLS playback.`)}
       <div class="section-title">Active source configuration</div>
       <section class="grid grid-2">
         <div class="card-panel"><div class="card-title-row"><h3>Console capture</h3><span class="badge ${live ? "green" : ""}" id="dp-capture-badge">${live ? "CONNECTED" : "WAITING"}</span></div>
@@ -34,6 +38,8 @@
       <section class="grid grid-2" style="margin-top:16px">
         <div class="card-panel" id="discord-link-panel"><h3>Your Discord account</h3><p class="muted">Loading…</p></div>
         <div class="card-panel"><div class="card-title-row"><h3>In Discord</h3><span class="badge ${live ? "green" : ""}" id="dp-live-badge">${live ? "LIVE IN THE ACTIVITY" : "OFFLINE"}</span></div>
+          ${hlsUrl ? `<label>Public HLS URL</label><div class="copy-field"><input readonly aria-label="Public HLS URL" value="${esc(hlsUrl)}"><button class="btn btn-ghost btn-sm" data-copy="${esc(hlsUrl)}">Copy</button></div>
+          <p>Anyone with this URL can pull the live feed into OBS, FFmpeg or their own server. This profile has no automatic destination pushes.</p>` : ""}
           <p>Join a voice channel in Discord, press <strong>🚀 Activities</strong> and open the CastNexus app. Your stream plays there as soon as the console is live.</p>
           <div style="display:flex;gap:8px;flex-wrap:wrap"><a class="btn btn-ghost btn-sm" href="${esc(activityUrl)}" target="_blank" rel="noopener">Preview the Activity page</a><button class="btn btn-ghost btn-sm" data-nav="settings">Activity settings</button></div>
         </div>

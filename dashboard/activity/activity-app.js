@@ -62,6 +62,7 @@
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (hls) { try { hls.destroy(); } catch (e) {} hls = null; }
     var video = $("video");
+    video.onerror = null;
     video.pause();
     video.srcObject = null;
     video.removeAttribute("src");
@@ -69,12 +70,8 @@
   }
 
   function streamPath(login) { return "public/" + encodeURIComponent(login); }
-  // LL-HLS only, on the SAME URL as CastNexus' public playback link
-  // (/hls/public/<login>/index.m3u8), root-absolute. Inside Discord, add the
-  // URL Mapping  /hls -> <domain>/hls  so it reaches exactly that route.
-  // Without it, Discord's root mapping sends it to <domain>/activity/hls, the
-  // Activity's own guarded copy.
-  function streamUrl(login) { return "/hls/" + streamPath(login) + "/index.m3u8"; }
+  // Use the Activity mapping in Discord and its guarded equivalent on the host.
+  function streamUrl(login) { return url("hls/" + streamPath(login) + "/index.m3u8"); }
 
   function updateUnmute() {
     var video = $("video");
@@ -95,22 +92,26 @@
     updateUnmute();
   }
 
-  // A transport only counts as working once the video clock is really moving
-  // (a "playing" event alone is not proof inside Discord). Resolves on
-  // progress, rejects after `ms`.
   function waitForProgress(mine, label, ms) {
     var video = $("video");
     return new Promise(function (resolve, reject) {
       var start = video.currentTime, began = Date.now();
+      function finish(error) {
+        clearInterval(timer);
+        video.removeEventListener("error", onError);
+        if (error) reject(error); else resolve();
+      }
+      function onError() {
+        var error = video.error;
+        if (error) finish(new Error(label + ": media error " + error.code + " " + (error.message || "")));
+      }
       var timer = setInterval(function () {
-        if (mine !== session) { clearInterval(timer); return reject(new Error("superseded")); }
-        if (video.currentTime > start + 0.4 && video.readyState >= 2) { clearInterval(timer); return resolve(); }
-        if (Date.now() - began > ms) {
-          clearInterval(timer);
-          var err = video.error ? " (media error " + video.error.code + (video.error.message ? ": " + video.error.message : "") + ")" : "";
-          reject(new Error(label + ": no video after " + Math.round(ms / 1000) + " s" + err + ", readyState " + video.readyState));
-        }
-      }, 250);
+        if (mine !== session) return finish(new Error("superseded"));
+        if (video.error) return onError();
+        if (video.currentTime > start + 0.4 && video.readyState >= 2 && video.videoWidth > 0) return finish();
+        if (Date.now() - began > ms) finish(new Error(label + ": no video after " + Math.round(ms / 1000) + " s, readyState " + video.readyState));
+      }, 200);
+      video.addEventListener("error", onError);
     });
   }
 
@@ -142,7 +143,9 @@
       hls = new Hls({
         enableWorker:false,
         lowLatencyMode:true,
-        liveSyncDurationCount:2,
+        liveSyncDuration:2.5,
+        liveMaxLatencyDuration:5,
+        maxLiveSyncPlaybackRate:1.1,
         backBufferLength:10,
         manifestLoadingMaxRetry:4, levelLoadingMaxRetry:4, fragLoadingMaxRetry:4,
       });
@@ -150,8 +153,9 @@
       hls.on(Hls.Events.MANIFEST_PARSED, function () { playVideo(); });
       hls.on(Hls.Events.ERROR, function (_e, data) {
         if (!data || !data.fatal || mine !== session) return;
-        if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries++ < 2) { hls.recoverMediaError(); return; }
         var why = variant + "-hls: " + data.type + "/" + data.details + (data.response && data.response.code ? " (HTTP " + data.response.code + ")" : "") + (data.error && data.error.message ? " - " + data.error.message : "");
+        if (variant === "ll" && DECODER_ERROR.test(why)) markH264Broken();
+        if (!DECODER_ERROR.test(why) && data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveries++ < 1) { hls.recoverMediaError(); return; }
         if (!started) failNow(new Error(why)); else midStreamFailure(variant, why);
       });
       onPolicyBlock = function (why) { if (!started) failNow(new Error(variant + "-hls: " + why)); };
@@ -184,20 +188,13 @@
   // Transports, best latency first; one that dies mid-stream is demoted.
   var TRANSPORT_LABELS = { ll:"LL-HLS", native:"LL-HLS (native)", compat:"VP9 compatibility" };
 
-  // --- H.264 decoder missing -> VP9 compatibility stream -------------------------
-  // Discord decodes H.264 only on the GPU. If this client can't (Hardware
-  // Acceleration off, driver problem), the server makes a VP9 + Opus copy on
-  // demand, which every Discord build decodes in software. Remembered on this
-  // device for a day so the next start goes straight to it.
-  var DECODER_ERROR = /DECODER_ERROR_NOT_SUPPORTED|kUnsupportedConfig|bufferAddCodecError|decoder initialization failed/i;
-  var H264_KEY = "castnexus-activity-h264-broken";
+  // Prefer VP9 for this Activity session when H.264 decoder startup fails.
+  var DECODER_ERROR = /DECODER_ERROR_NOT_SUPPORTED|kUnsupportedConfig|bufferAddCodecError|decoder initialization failed|media error [34]\b|DEMUXER_ERROR_NO_SUPPORTED_STREAMS|manifestIncompatibleCodecsError/i;
   var h264Broken = false;
-  try { h264Broken = Date.now() - Number(localStorage.getItem(H264_KEY) || 0) < 24 * 3600 * 1000; } catch (e) {}
   function markH264Broken() {
     if (h264Broken) return;
     h264Broken = true;
-    try { localStorage.setItem(H264_KEY, String(Date.now())); } catch (e) {}
-    report("this Discord client can't decode H.264 - switching to the VP9 compatibility stream");
+    report("H.264 playback failed on this client; trying VP9");
   }
   var compatKeepalive = null;
   function requestCompat(login) {
@@ -212,7 +209,8 @@
         if (mine !== session) return reject(new Error("superseded"));
         overlay("Starting a compatible video stream for your Discord app…", "Your Discord can't decode H.264 (hardware acceleration is probably off), so CastNexus is making a VP9 copy. This takes a few seconds.");
         requestCompat(login).then(function (d) {
-          if (d.ready) return resolve(d.url);
+          if (mine !== session) throw new Error("superseded");
+          if (d.ready) return resolve(url(d.url.replace(/^\//, "")));
           if (d.busy) throw new Error("compat: " + d.error);
           if (Date.now() - began > 30000) throw new Error("compat: stream not ready after 30 s");
           setTimeout(poll, 1500);
@@ -245,7 +243,7 @@
     list.sort(function (a, b) { return (demoted[a] || 0) - (demoted[b] || 0); }); // stable: keeps latency order within a tier
     if (transportOk && list.indexOf(transportOk) > 0 && !demoted[transportOk]) { list.splice(list.indexOf(transportOk), 1); list.unshift(transportOk); }
     // H.264 known not to decode here: straight to VP9, skip the H.264 transports.
-    if (h264Broken && list.indexOf("compat") >= 0) list = ["compat"];
+    if (h264Broken && list.indexOf("compat") >= 0) list = ["compat"].concat(list.filter(function (name) { return name !== "compat"; }));
     return list;
   }
   function startTransport(name, login, mine) {
@@ -297,7 +295,7 @@
           // The stream arrived but this Discord app can't decode it: a
           // problem on this viewer's PC, not the server (it plays for others).
           if (DECODER_ERROR.test(detail)) {
-            return decoderProblem(login, mine, detail);
+            return decoderProblem(mine, detail);
           }
           overlay("Can't play the stream in Discord right now - retrying…", detail);
           reconnectSoon(null, 8000, detail);
@@ -321,36 +319,17 @@
         // (the native player would fail the same way).
         if (name !== "compat" && DECODER_ERROR.test(msg) && queue.indexOf("compat") >= 0) {
           markH264Broken();
-          queue = ["compat"];
+          queue = ["compat"].concat(queue.filter(function (name) { return name !== "compat"; }));
         }
         next();
       });
     })();
   }
 
-  // This viewer's Discord app couldn't start a video decoder. Discord's
-  // desktop app has no software H.264 decoder and relies on the GPU, so this
-  // almost always means Hardware Acceleration is off (or a GPU driver issue).
-  // Show the fix, open Discord's own "enable hardware acceleration" prompt
-  // once, and retry slowly.
-  var hwPrompted = false;
-  function decoderProblem(login, mine, detail) {
-    return fetch(streamUrl(login), { cache:"no-store" }).then(function (r) { return r.text(); }).catch(function () { return ""; }).then(function (playlist) {
-      if (mine !== session) return;
-      var codecs = (playlist.match(/CODECS="([^"]+)"/) || [])[1] || (detail.match(/codecs=["']?([\w.]+)/i) || [])[1] || "H.264";
-      var video = codecs.split(",").map(function (c) { return c.trim(); }).filter(function (c) { return /^(avc|hvc|hev|av01|vp0?9)/i.test(c); })[0] || codecs;
-      var ms = window.MediaSource && window.MediaSource.isTypeSupported ? window.MediaSource.isTypeSupported('video/mp4; codecs="' + video + '"') : "n/a";
-      report("viewer cannot decode " + video + " (MediaSource.isTypeSupported=" + ms + ") - hardware acceleration is probably off in this Discord app");
-      overlay("Your Discord app can't decode this video (" + video + ").",
-        "Fix on your PC: Discord → User Settings → Advanced → turn ON Hardware Acceleration, let Discord restart, then open the Activity again. Still failing? Update your graphics driver. (Other viewers are not affected.) Details: " + detail);
-      if (!hwPrompted && discord && discord.commands && discord.commands.encourageHardwareAcceleration) {
-        hwPrompted = true;
-        discord.commands.encourageHardwareAcceleration().then(function (r) {
-          report("hardware acceleration prompt: enabled=" + !!(r && r.enabled));
-        }).catch(function () {});
-      }
-      reconnectSoon(null, 30000, null, true); // keep the fix on screen while retrying
-    });
+  function decoderProblem(mine, detail) {
+    if (mine !== session) return;
+    overlay("Discord could not start a video decoder. Retrying…", detail);
+    reconnectSoon(null, 8000, null, true);
   }
 
   function probe(target) {
@@ -364,6 +343,7 @@
 
   // Tear down the media of a failed attempt without bumping the session.
   function stopMediaOnly() {
+    clearInterval(compatKeepalive);
     if (hls) { try { hls.destroy(); } catch (e) {} hls = null; }
     var video = $("video");
     video.onerror = null;

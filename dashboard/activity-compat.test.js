@@ -26,10 +26,12 @@ test("config defaults and limits", () => {
 });
 
 test("FFmpeg reads the public program and publishes VP9 + Opus to activity-vp9/<login>", () => {
-  const args = ffmpegArgs({ login:"neko", rtmpOrigin:"rtmp://127.0.0.1:1935", rtspOrigin:"rtsp://127.0.0.1:8554", config:compatConfig({}) });
-  assert.equal(args[args.indexOf("-i") + 1], "rtmp://127.0.0.1:1935/public/neko");
+  const args = ffmpegArgs({ login:"neko", rtspOrigin:"rtsp://127.0.0.1:8554", config:compatConfig({}) });
+  assert.equal(args[args.indexOf("-i") + 1], "rtsp://127.0.0.1:8554/public/neko");
   assert.equal(args[args.indexOf("-c:v") + 1], "libvpx-vp9");
   assert.equal(args[args.indexOf("-c:a") + 1], "libopus");
+  assert.equal(args[args.indexOf("-g") + 1], "30");
+  assert.equal(args[args.indexOf("-strict") + 1], "experimental");
   assert.equal(args.at(-1), "rtsp://127.0.0.1:8554/activity-vp9/neko");
 });
 

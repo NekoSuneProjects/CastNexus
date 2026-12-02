@@ -73,7 +73,7 @@ function selectedChannelLogin({ lockedChannel = "", savedChannel = "", ownerLogi
 // "/public/<login>/index.m3u8" is allowed only for the selected channel.
 function streamPathAllowed(reqPath, selectedLogin) {
   if (!selectedLogin) return false;
-  const match = String(reqPath || "").match(/^\/public\/([^/]+)(?:\/|$)/);
+  const match = String(reqPath || "").match(/^\/(?:public|activity-vp9)\/([^/]+)(?:\/|$)/);
   if (!match) return false;
   try { return decodeURIComponent(match[1]).toLowerCase() === selectedLogin; } catch { return false; }
 }
@@ -234,7 +234,7 @@ function createDiscordActivityRouter({
     if (++diag.count <= 20) log(`[discord-activity] ${message}`);
   };
   const guard = (req, res, next) => {
-    const match = String(req.path || "").match(/^\/public\/([^/]+)(?:\/|$)/);
+    const match = String(req.path || "").match(/^\/(?:public|activity-vp9)\/([^/]+)(?:\/|$)/);
     let login = null;
     if (match) { try { login = decodeURIComponent(match[1]).toLowerCase(); } catch {} }
     if (login && streamPathAllowed(req.path, login) && allowed(login)) return next();
@@ -247,6 +247,14 @@ function createDiscordActivityRouter({
     target, changeOrigin:true, pathRewrite:{ [`^(/activity)?/${prefix}`]:"" }, logLevel:"warn",
     onProxyRes:(proxyRes, req) => {
       proxyRes.headers["x-castnexus-activity"] = "proxied";
+      const location = proxyRes.headers.location;
+      if (location?.startsWith("/") && !location.startsWith("//")) {
+        proxyRes.headers.location = req.baseUrl + location;
+      }
+      if (/\.m3u8(?:\?|$)/.test(req.originalUrl || req.url)) {
+        proxyRes.headers["cache-control"] = "no-store";
+        proxyRes.headers["x-accel-buffering"] = "no";
+      }
       if (proxyRes.statusCode >= 400) diagLog(`MediaMTX (${target}) answered ${proxyRes.statusCode} for ${String(req.originalUrl || req.url).replace(new RegExp(`^(/activity)?/${prefix}`), "").split("?")[0]} - is that path live and is the castnexus-mediamtx container running?`);
     },
     onError:(err, req, res) => {

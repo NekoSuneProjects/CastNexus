@@ -39,7 +39,13 @@ test("public channel info drops non-https avatars", () => {
 });
 
 async function withServer(channelRef, fn) {
-  const upstream = http.createServer((req, res) => { res.end(`upstream:${req.method}:${req.url}`); });
+  const upstream = http.createServer((req, res) => {
+    if (req.url === "/activity-vp9/nekosunevr/index.m3u8") {
+      res.writeHead(302, { location:"/activity-vp9/nekosunevr/index.m3u8?cookieCheck=1" });
+      return res.end();
+    }
+    res.end(`upstream:${req.method}:${req.url}`);
+  });
   await new Promise(r => upstream.listen(0, "127.0.0.1", r));
   const target = `http://127.0.0.1:${upstream.address().port}`;
   const app = express();
@@ -74,6 +80,13 @@ test("router serves the page, SDK and only the selected channel's stream", async
     assert.deepEqual(channel, { login:"nekosunevr", displayName:"NekoSuneVR", profileImageUrl:null, live:true, source:"console" });
 
     assert.equal(await (await fetch(base + "/activity/hls/public/nekosunevr/index.m3u8")).text(), "upstream:GET:/public/nekosunevr/index.m3u8");
+    const vp9Master = await fetch(base + "/activity/hls/activity-vp9/nekosunevr/index.m3u8");
+    assert.equal(await vp9Master.text(), "upstream:GET:/activity-vp9/nekosunevr/index.m3u8?cookieCheck=1");
+    const vp9Playlist = await fetch(base + "/activity/hls/activity-vp9/nekosunevr/video1_stream.m3u8?_HLS_msn=5&_HLS_part=2");
+    assert.equal(vp9Playlist.headers.get("cache-control"), "no-store");
+    assert.equal(vp9Playlist.headers.get("x-accel-buffering"), "no");
+    assert.equal(await vp9Playlist.text(), "upstream:GET:/activity-vp9/nekosunevr/video1_stream.m3u8?_HLS_msn=5&_HLS_part=2");
+    assert.equal((await fetch(base + "/activity/hls/activity-vp9/friend/index.m3u8")).status, 404);
     assert.equal((await fetch(base + "/activity/tshls/public/nekosunevr/index.m3u8")).status, 404, "LL-HLS only: no classic/VRChat feed");
     assert.equal((await fetch(base + "/activity/vrchat-hls/public/nekosunevr/index.m3u8")).status, 404);
     assert.equal((await fetch(base + "/activity/webrtc/public/nekosunevr/whep", { method:"POST", body:"v=0" })).status, 404, "the Activity offers no WebRTC");
