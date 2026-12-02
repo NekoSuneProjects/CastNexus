@@ -13,6 +13,15 @@ on:
           - desktop
           - all
         default: docker
+      architecture:
+        description: Docker architecture (full releases always build both)
+        required: true
+        type: choice
+        options:
+          - both
+          - amd64
+          - arm64
+        default: both
       channel:
         description: Release channel
         required: true
@@ -201,12 +210,14 @@ jobs:
 
   docker-publish:
     if: ${{ inputs.target == 'all' || inputs.target == 'docker' }}
+    name: Docker ${{ matrix.service }} (${{ matrix.arch }})
     needs: meta
     strategy:
       fail-fast: false
       matrix:
         service: [dashboard, dns, intercept, oauth-broker, vrchat-relay, relaystream]
-    runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted","neko-build"]') || 'ubuntu-latest' }}
+        arch: ${{ fromJSON((inputs.target == 'all' || inputs.architecture == 'both') && '["amd64","arm64"]' || format('["{0}"]', inputs.architecture)) }}
+    runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted","neko-build"]') || (matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest') }}
     permissions:
       contents: read
       packages: write
@@ -227,6 +238,7 @@ jobs:
             Dockerfile.dockerignore
           sparse-checkout-cone-mode: false
       - uses: docker/setup-qemu-action@v3
+        if: inputs.runner == 'self-hosted'
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -243,30 +255,77 @@ jobs:
           echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
           echo "repo=$REPO" >> "$GITHUB_OUTPUT"
       - name: Build and push ${{ matrix.service }} image
+        id: image
         uses: docker/build-push-action@v6
         with:
           context: ./${{ matrix.service }}
           file: ${{ matrix.service == 'dashboard' && './_docker/Dockerfile' || '' }}
           push: true
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/${{ matrix.arch }}
           build-args: |
             CASTNEXUS_VERSION=${{ steps.tags.outputs.version }}
             CASTNEXUS_CHANNEL=${{ steps.tags.outputs.channel }}
             CASTNEXUS_REVISION=${{ github.sha }}
           tags: |
-            ghcr.io/${{ steps.tags.outputs.repo }}-${{ matrix.service }}:${{ steps.tags.outputs.version }}
-            ghcr.io/${{ steps.tags.outputs.repo }}-${{ matrix.service }}:${{ steps.tags.outputs.channel == 'stable' && 'latest' || 'beta' }}
+            ghcr.io/${{ steps.tags.outputs.repo }}-${{ matrix.service }}:${{ steps.tags.outputs.version }}-${{ matrix.arch }}
+            ghcr.io/${{ steps.tags.outputs.repo }}-${{ matrix.service }}:${{ steps.tags.outputs.channel == 'stable' && 'latest' || 'beta' }}-${{ matrix.arch }}
           labels: |
             org.opencontainers.image.title=CastNexus ${{ matrix.service }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.tags.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha,scope=castnexus-${{ matrix.service }}
-          cache-to: type=gha,mode=max,scope=castnexus-${{ matrix.service }}
+          cache-from: type=gha,scope=castnexus-${{ matrix.service }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=castnexus-${{ matrix.service }}-${{ matrix.arch }}
+
+      - name: Save published image digest
+        env:
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: printf '%s\n' "$DIGEST" > image-digest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docker-digest-${{ matrix.service }}-${{ matrix.arch }}
+          path: image-digest
+          if-no-files-found: error
+          overwrite: true
+
+  docker-manifests:
+    if: ${{ inputs.target == 'all' || (inputs.target == 'docker' && inputs.architecture == 'both') }}
+    needs: [meta, docker-publish]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [dashboard, dns, intercept, oauth-broker, vrchat-relay, relaystream]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: docker-digest-${{ matrix.service }}-*
+          path: digests
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish multi-architecture tags
+        env:
+          SERVICE: ${{ matrix.service }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          CHANNEL_TAG: ${{ needs.meta.outputs.channel == 'stable' && 'latest' || 'beta' }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}-$SERVICE"
+          AMD64=$(cat "digests/docker-digest-$SERVICE-amd64/image-digest")
+          ARM64=$(cat "digests/docker-digest-$SERVICE-arm64/image-digest")
+          docker buildx imagetools create \
+            --tag "$IMAGE:$VERSION" --tag "$IMAGE:$CHANNEL_TAG" \
+            "$IMAGE@$AMD64" "$IMAGE@$ARM64"
 
   release:
     if: ${{ inputs.target == 'all' }}
-    needs: [meta, build-electron, build-cli, docker-publish]
+    needs: [meta, build-electron, build-cli, docker-manifests]
     runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted","neko-build"]') || 'ubuntu-latest' }}
     permissions:
       contents: write
