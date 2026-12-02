@@ -52,8 +52,8 @@ PS5 ──RTMP──> CastNexus (VPS console gateway) ──> Twitch / YouTube /
 | --- | --- |
 | CastNexus on a **public HTTPS domain**, e.g. `https://castnexus.example.com` behind a reverse proxy | Discord only loads Activities over HTTPS from a real domain. A raw IP or plain HTTP won't work. |
 | A Discord application (free) | Discord runs the Activity under your application. |
-| `CASTNEXUS_CONSOLE_STREAMING=true` (default) | Needed for the PS5 / console source. |
-| Nothing extra for video | The Activity plays **HLS only**, over HTTPS through Discord's proxy, so no UDP ports or WebRTC setup are needed (latency is about 2-6 s). |
+| Console capture configured | Set up the DNS gateway and Twitch stream key for your console. A Discord Activity profile only requires `CASTNEXUS_DISCORD_ACTIVITY=true`. |
+| Nothing extra for video | The Activity plays **HLS only**, over HTTPS through Discord's proxy, so no UDP ports or WebRTC setup are needed. |
 
 ## 2. Create the Discord application
 
@@ -249,19 +249,20 @@ With these settings:
 - **Gone:** the Music 24/7 radio and PC/OBS options disappear from the Studio,
   and any PC/OBS or radio stream that arrives is ignored.
 
-### Discord Activity profiles (console → Discord only)
+### Discord Activity profiles
 
-To use the console only for Discord, with no restreaming at all, create a
+To use your console in Discord and make its stream available for external players to pull, create a
 **Discord Activity** profile. It's a Docker-only profile type and is available
 whenever `CASTNEXUS_DISCORD_ACTIVITY=true`.
 
 - **How it works:** it captures the console exactly like a Console profile (DNS
-  gateway + your Twitch stream key). The stream's **only** output is the Discord
-  Activity.
+  gateway + your Twitch stream key). CastNexus serves the feed to the Discord
+  Activity and exposes a **Public HLS URL** in the profile. CastNexus skips
+  automatic destination and RelayStream pushes for this profile.
 - **What the Studio shows** for this profile:
   - **Discord Activity**: console capture (CastNexus / DNS host, masked Twitch
     key), the stream key (import from Twitch with OAuth2, or enter manually),
-    your Discord link, and whether you're live in the Activity
+    your Discord link, live status, and a copy button for the Public HLS URL
   - **Profiles** and **Settings**
   - **Admin**, for the host owner
 - **What's hidden:** Overview, Sources, Destinations, Overlay Studio, Music
@@ -269,6 +270,11 @@ whenever `CASTNEXUS_DISCORD_ACTIVITY=true`.
   no destinations.
 - **It works with console streaming off.** Discord Activity profiles follow
   `CASTNEXUS_DISCORD_ACTIVITY`, not `CASTNEXUS_CONSOLE_STREAMING`.
+
+Paste the public URL, `https://<domain>/hls/public/<login>/index.m3u8`, into
+OBS, FFmpeg, or your own relay server. Anyone who can reach the server and has
+the URL can watch while the selected profile is live. Your external relay can
+push that feed to destinations you configure there.
 
 A Discord-only server:
 
@@ -358,12 +364,12 @@ VPS console gateway (`--profile vps-console`) so the console reaches CastNexus.
 | Activity is blank or shows a Discord error | The URL-mapping target must be `your-domain/activity`. Check that `https://your-domain/activity/` opens in a browser. |
 | Shows offline while you are live | The selected channel must be the CastNexus account receiving the stream. Check Settings → Discord Activity. For consoles, the account needs its Twitch stream key ([CONSOLE-STREAM-KEY.md](CONSOLE-STREAM-KEY.md)). |
 | Settings card says only the owner can change it | You aren't the host owner. Set `CASTNEXUS_OWNER_LOGIN` to your login, or sign in as the owner. |
-| 2-6 s delay | Normal for HLS. The Activity is HLS-only, because WebRTC can't get through Discord's sandbox. |
+| Playback sits 10–15 s behind live | The hls.js player targets 2.5 s behind the playlist edge and seeks forward when it falls more than 5 s behind. For a 3–5 s end-to-end target, preserve the playlist query string through the reverse proxy, bypass caching and buffering for playlists, and keep the source keyframe interval around 1–2 s where configurable. |
 | No sound | Tap **Tap to unmute**. Every viewer starts muted. |
 | Auto mode doesn't find me | Link Discord in Settings, and keep *Show me in the Discord Activity* on. You must be live on CastNexus and **in that voice channel** with the Discord account you linked. |
 | "Link Discord" fails / Discord says *Invalid OAuth2 redirect_uri* | Add the exact URL from Settings → Discord Activity under OAuth2 → Redirects in the Discord portal. Set `DISCORD_REDIRECT_URI` if your public domain differs. |
 | Avatars are broken | Update CastNexus. Avatars are now served by your server, because Discord blocks outside images. |
 | Stuck on *Reconnecting…* | Run `docker logs castnexus-dashboard \| grep "discord-activity] viewer"`. The Activity reports which transport it used, or why each one failed, and also shows the reason under the spinner. The Activity plays **LL-HLS only**: hls.js first, then the browser's native player on the same LL-HLS URL (Discord on iPhone, or clients whose sandbox blocks `blob:`). It counts playback as working only once the video is actually moving, retries after a 12 s stall, and shows the method in use in the player bar (e.g. *LIVE · Console · LL-HLS*). |
 | Video errors with HTTP 404 inside Discord, but `https://<domain>/hls/public/<login>/index.m3u8` plays in a browser | Add the `/hls` URL Mapping (section 2, step 4). The text under the spinner includes a `probe:` result. `(proxied)` means MediaMTX answered, `(refused)` means the CastNexus guard refused the channel, and `header missing` means your reverse proxy or CDN answered before CastNexus. |
-| One viewer sees *"video decoder initialization failed"* / *kUnsupportedConfig* while others can watch | That viewer's Discord can't decode H.264 (Discord decodes it only on the GPU; Hardware Acceleration is off or the driver can't). CastNexus switches that viewer to a **VP9 compatibility stream** automatically: the player bar shows *VP9 compatibility* and the log shows `VP9 compatibility stream for <login> started`. It's remembered on that device for a day. For the original quality, the viewer can turn on Discord → Settings → Advanced → **Hardware Acceleration**. Disable the fallback with `DISCORD_ACTIVITY_COMPAT=false`. |
+| One viewer sees *"video decoder initialization failed"* or *kUnsupportedConfig* | CastNexus automatically tries an on-demand **VP9/Opus** rendition. The player bar shows *VP9 compatibility* when it starts playing. Check CastNexus dashboard logs for FFmpeg errors if that rendition fails to start. |
 | Works in a browser but not in Discord | Check the `viewer:` lines in `docker logs`. If the sandbox blocks `blob:`, the log says *security policy blocks media-src blob - using native HLS*, and playback continues on the native player. |
