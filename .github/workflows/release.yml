@@ -13,6 +13,19 @@ on:
           - desktop
           - all
         default: docker
+      docker_image:
+        description: Docker image (full releases always build every image)
+        required: true
+        type: choice
+        options:
+          - dashboard
+          - dns
+          - intercept
+          - oauth-broker
+          - vrchat-relay
+          - relaystream
+          - all
+        default: dashboard
       architecture:
         description: Docker architecture (full releases always build both)
         required: true
@@ -60,12 +73,15 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       channel: ${{ steps.meta.outputs.channel }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
+      docker_images: ${{ steps.meta.outputs.docker_images }}
     steps:
       - id: meta
         shell: bash
         env:
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_CHANNEL: ${{ inputs.channel }}
+          BUILD_TARGET: ${{ inputs.target }}
+          DOCKER_IMAGE: ${{ inputs.docker_image }}
         run: |
           set -euo pipefail
 
@@ -105,6 +121,13 @@ jobs:
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
           echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
+
+          if [[ "$BUILD_TARGET" == "all" || "$DOCKER_IMAGE" == "all" ]]; then
+            IMAGES='["dashboard","dns","intercept","oauth-broker","vrchat-relay","relaystream"]'
+          else
+            IMAGES=$(jq -cn --arg image "$DOCKER_IMAGE" '[$image]')
+          fi
+          echo "docker_images=$IMAGES" >> "$GITHUB_OUTPUT"
 
           echo "CastNexus $VERSION ($CHANNEL)"
 
@@ -215,7 +238,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [dashboard, dns, intercept, oauth-broker, vrchat-relay, relaystream]
+        service: ${{ fromJSON(needs.meta.outputs.docker_images) }}
         arch: ${{ fromJSON((inputs.target == 'all' || inputs.architecture == 'both') && '["amd64","arm64"]' || format('["{0}"]', inputs.architecture)) }}
     runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted","neko-build"]') || (matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest') }}
     permissions:
@@ -297,7 +320,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [dashboard, dns, intercept, oauth-broker, vrchat-relay, relaystream]
+        service: ${{ fromJSON(needs.meta.outputs.docker_images) }}
     steps:
       - uses: actions/download-artifact@v4
         with:

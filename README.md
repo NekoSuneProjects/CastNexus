@@ -329,20 +329,21 @@ Open **GitHub → Actions → CastNexus Release → Run workflow** on `main`, th
 
 | Target | Result |
 | --- | --- |
-| `docker` (default) | Publishes the six CastNexus Docker images to GHCR for the selected architecture and channel. |
+| `docker` (default) | Publishes the selected CastNexus Docker image or all six images to GHCR. |
 | `cli` | Builds the Windows and Linux CLI binaries and uploads them as workflow artifacts. |
 | `desktop` | Builds the Windows and Linux desktop installers and uploads them as workflow artifacts. |
 | `all` | Builds every target and publishes a GitHub Release or Pre-release. |
 
 Standalone CLI and Desktop artifacts can be downloaded from the workflow run for 14 days.
 
-For a Docker-only run, pick **both**, **amd64**, or **arm64**. Each architecture
+For a Docker-only run, choose one image or **all**. The default is **dashboard**.
+Then pick **both**, **amd64**, or **arm64**. Each architecture
 publishes independently as `:beta-amd64`, `:beta-arm64`, `:latest-amd64`, or
 `:latest-arm64`, with matching version-specific tags. For example, set
 `CASTNEXUS_IMAGE_TAG=beta-amd64` in your Docker environment to use the AMD64
 beta even if the ARM64 build fails. The shared `:beta`, `:latest`, and
 unsuffixed version tags are updated after both architecture builds succeed.
-Full releases always build both architectures.
+Full releases always build every image for both architectures.
 
 ## Make a beta
 
